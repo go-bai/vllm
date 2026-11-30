@@ -1068,6 +1068,12 @@ class NixlBaseConnectorWorker:
             if self._engine_heartbeat_interval > 0
             else 0.0
         )
+        # Serializes peer maintenance with the main-thread read paths and lets
+        # the idle watchdog skip when the engine is active.
+        self._peer_maintenance_lock = threading.Lock()
+        self._last_peer_maintenance = time.perf_counter()
+        self._peer_watchdog_stop = threading.Event()
+        self._peer_watchdog: threading.Thread | None = None
 
         self.model_config = vllm_config.model_config
 
@@ -1160,6 +1166,8 @@ class NixlBaseConnectorWorker:
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
+
+        self._start_peer_watchdog()
 
     def _validate_remote_parallel_config(
         self, agent_metadata: NixlAgentMetadata
@@ -3409,144 +3417,146 @@ class NixlBaseConnectorWorker:
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
-        assert self.transfer_topo is not None
-        done_sending = self._get_new_notifs()
-        done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
-        if newly_failed:
-            self._recv_failures.update(newly_failed)
-
-        done_sending.update(self._replicated_pcp_done_sending)
-        self._replicated_pcp_done_sending.clear()
-
-        # Process receive failures reported by background threads. Each
-        # producer already recorded a specific metric (handshake or
-        # notification), so only the failure bookkeeping runs here.
-        while not self._failed_recv_reqs.empty():
-            try:
-                req_id = self._failed_recv_reqs.get_nowait()
-            except queue.Empty:
-                break
-            self._handle_failed_transfer(
-                req_id, None, self._recv_failures, record_failed_transfer=False
+        with self._peer_maintenance_lock:
+            assert self.transfer_topo is not None
+            done_sending = self._get_new_notifs()
+            done_recving, newly_failed = self._pop_done_transfers(
+                self._recving_transfers
             )
+            if newly_failed:
+                self._recv_failures.update(newly_failed)
 
-        failed_recv_reqs: set[ReqId] = set()
-        if self._recv_failures:
-            # Keep failure bookkeeping independent of healthy request count.
-            for req_id in tuple(self._recv_failures):
-                if req_id not in self._recving_metadata:
-                    self._recv_failures.remove(req_id)
-                elif req_id not in self._recving_transfers:
-                    self._recv_failures.remove(req_id)
-                    failed_recv_reqs.add(req_id)
-            done_recving.update(failed_recv_reqs)
+            done_sending.update(self._replicated_pcp_done_sending)
+            self._replicated_pcp_done_sending.clear()
 
-        if len(done_sending) > 0 or len(done_recving) > 0:
-            logger.debug(
-                "Rank %s, get_finished: %s requests done sending "
-                "and %s requests done recving (%s failed)",
-                self.tp_rank,
-                len(done_sending),
-                len(done_recving),
-                len(failed_recv_reqs),
-            )
-
-        block_ids_for_blocksize_post_process = defaultdict(list)
-        block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
-        direct_device_recving = set[str]()
-        for req_id in done_recving:
-            # clean up metadata for completed requests
-            meta = self._recving_metadata.pop(req_id, None)
-            assert meta is not None, f"{req_id} not found in recving_metadata list"
-
-            # Skip KV sync and post-processing for failed requests
-            if req_id in failed_recv_reqs:
-                self._pending_recv_notifs.pop(req_id, None)
-                # TODO (NickLucche) handle failed transfer for HMA.
-                if not self._is_hma_required:
-                    self._invalid_block_ids.put(set(meta.local_block_ids[0]))
-                logger.warning(
-                    "Skipping KV post-processing for failed request %s",
-                    req_id,
+            # Process receive failures reported by background threads. Each
+            # producer already recorded a specific metric (handshake or
+            # notification), so only the failure bookkeeping runs here.
+            while not self._failed_recv_reqs.empty():
+                try:
+                    req_id = self._failed_recv_reqs.get_nowait()
+                except queue.Empty:
+                    break
+                self._handle_failed_transfer(
+                    req_id, None, self._recv_failures, record_failed_transfer=False
                 )
-                continue
 
-            self._send_pending_recv_notifs(req_id)
-            assert meta.remote is not None
-            if self.use_host_buffer:
-                self.sync_recved_kv_to_device(req_id, meta)
+            failed_recv_reqs: set[ReqId] = set()
+            if self._recv_failures:
+                # Keep failure bookkeeping independent of healthy request count.
+                for req_id in tuple(self._recv_failures):
+                    if req_id not in self._recving_metadata:
+                        self._recv_failures.remove(req_id)
+                    elif req_id not in self._recving_transfers:
+                        self._recv_failures.remove(req_id)
+                        failed_recv_reqs.add(req_id)
+                done_recving.update(failed_recv_reqs)
 
-            direct_device_recving.add(req_id)
+            if len(done_sending) > 0 or len(done_recving) > 0:
+                logger.debug(
+                    "Rank %s, get_finished: %s requests done sending "
+                    "and %s requests done recving (%s failed)",
+                    self.tp_rank,
+                    len(done_sending),
+                    len(done_recving),
+                    len(failed_recv_reqs),
+                )
 
-            if meta.region_blocks_to_zero is not None:
-                # P/D group positions differ. Use the actual region read plan,
-                # including any local allocation padding the read did not cover.
-                self._zero_region_blocks(meta.region_blocks_to_zero)
-                continue
+            block_ids_for_blocksize_post_process = defaultdict(list)
+            block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
+            direct_device_recving = set[str]()
+            for req_id in done_recving:
+                # clean up metadata for completed requests
+                meta = self._recving_metadata.pop(req_id, None)
+                assert meta is not None, f"{req_id} not found in recving_metadata list"
 
-            # Post processing for heteroblocksize/layout, and for blocks the
-            # transfer clipped. _pair_blocks_by_last_token records the covered
-            # sub-block range per request in meta.covered_sub_blocks.
-            remote_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
-            block_size_ratio = self.transfer_topo.block_size_ratio(
-                remote_info.remote_block_size
-            )
-            hetero_ppl = (
-                remote_info.remote_physical_blocks_per_logical
-                != self._physical_blocks_per_logical_kv_block
-            )
-            if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
-                for g, local_group in enumerate(meta.local_physical_block_ids):
-                    if not local_group or _is_ssm_spec(self._group_spec_types[g]):
-                        continue
-                    # Range of remote-sized sub-blocks the transfer covered;
-                    # everything outside it was clipped and must be zeroed.
-                    covered_sub_blocks = (
-                        meta.covered_sub_blocks[g]
-                        if meta.covered_sub_blocks is not None
-                        else range(
-                            min(
-                                len(local_group) * block_size_ratio,
-                                len(meta.remote.block_ids[g]),
+                # Skip KV sync and post-processing for failed requests
+                if req_id in failed_recv_reqs:
+                    self._pending_recv_notifs.pop(req_id, None)
+                    # TODO (NickLucche) handle failed transfer for HMA.
+                    if not self._is_hma_required:
+                        self._invalid_block_ids.put(set(meta.local_block_ids[0]))
+                    logger.warning(
+                        "Skipping KV post-processing for failed request %s",
+                        req_id,
+                    )
+                    continue
+
+                self._send_pending_recv_notifs(req_id)
+                assert meta.remote is not None
+                if self.use_host_buffer:
+                    self.sync_recved_kv_to_device(req_id, meta)
+
+                direct_device_recving.add(req_id)
+
+                if meta.region_blocks_to_zero is not None:
+                    # P/D group positions differ. Use the actual region read plan,
+                    # including any local allocation padding the read did not cover.
+                    self._zero_region_blocks(meta.region_blocks_to_zero)
+                    continue
+
+                # Post processing for heteroblocksize/layout, and for blocks the
+                # transfer clipped. _pair_blocks_by_last_token records the covered
+                # sub-block range per request in meta.covered_sub_blocks.
+                remote_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
+                block_size_ratio = self.transfer_topo.block_size_ratio(
+                    remote_info.remote_block_size
+                )
+                hetero_ppl = (
+                    remote_info.remote_physical_blocks_per_logical
+                    != self._physical_blocks_per_logical_kv_block
+                )
+                if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
+                    for g, local_group in enumerate(meta.local_physical_block_ids):
+                        if not local_group or _is_ssm_spec(self._group_spec_types[g]):
+                            continue
+                        # Range of remote-sized sub-blocks the transfer covered;
+                        # everything outside it was clipped and must be zeroed.
+                        covered_sub_blocks = (
+                            meta.covered_sub_blocks[g]
+                            if meta.covered_sub_blocks is not None
+                            else range(
+                                min(
+                                    len(local_group) * block_size_ratio,
+                                    len(meta.remote.block_ids[g]),
+                                )
                             )
                         )
+                        block_ids_for_blocksize_post_process[block_size_ratio].append(
+                            (g, local_group, covered_sub_blocks)
+                        )
+                # post processing for heterogeneous attention
+                if self.enable_heterogeneous_attn_post_process:
+                    block_ids_for_heterogeneous_attn_post_process.append(
+                        meta.local_physical_block_ids[0]
                     )
-                    block_ids_for_blocksize_post_process[block_size_ratio].append(
-                        (g, local_group, covered_sub_blocks)
-                    )
-            # post processing for heterogeneous attention
-            if self.enable_heterogeneous_attn_post_process:
-                block_ids_for_heterogeneous_attn_post_process.append(
-                    meta.local_physical_block_ids[0]
+            for (
+                block_size_ratio,
+                block_ids_list,
+            ) in block_ids_for_blocksize_post_process.items():
+                # MLA never needs the block-size/layout conversion, but its
+                # clipped blocks still need zeroing.
+                convert = not self.use_mla and (
+                    block_size_ratio > 1 or self.enable_permute_local_kv
                 )
-        for (
-            block_size_ratio,
-            block_ids_list,
-        ) in block_ids_for_blocksize_post_process.items():
-            # MLA never needs the block-size/layout conversion, but its
-            # clipped blocks still need zeroing.
-            convert = not self.use_mla and (
-                block_size_ratio > 1 or self.enable_permute_local_kv
+                self.post_process_device_kv_on_receive(
+                    block_size_ratio, block_ids_list, convert
+                )
+
+            for block_ids in block_ids_for_heterogeneous_attn_post_process:
+                self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
+
+            self._sync_device_after_direct_recv(direct_device_recving)
+
+            # Handle timeout to avoid stranding blocks on remote.
+            self._reap_expired_send_leases(done_sending)
+
+            self._run_peer_maintenance()
+            return KVConnectorTransferResults(
+                finished_sending=done_sending,
+                finished_recving=done_recving,
+                failed_recving=failed_recv_reqs,
             )
-            self.post_process_device_kv_on_receive(
-                block_size_ratio, block_ids_list, convert
-            )
-
-        for block_ids in block_ids_for_heterogeneous_attn_post_process:
-            self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
-
-        self._sync_device_after_direct_recv(direct_device_recving)
-
-        # Handle timeout to avoid stranding blocks on remote.
-        self._reap_expired_send_leases(done_sending)
-
-        self._heartbeat_remote_engines()
-        self._cleanup_remote_engines()
-        return KVConnectorTransferResults(
-            finished_sending=done_sending,
-            finished_recving=done_recving,
-            failed_recving=failed_recv_reqs,
-        )
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         """Compatibility wrapper for the legacy completion API."""
@@ -4321,7 +4331,8 @@ class NixlBaseConnectorWorker:
         }
         if not replaced and not invalid:
             return
-        # _recving_metadata is only accessed from this (main) thread.
+        # _recving_metadata is accessed only under _peer_maintenance_lock (main
+        # thread or the idle watchdog).
         busy = {
             meta.remote.engine_id
             for meta in self._recving_metadata.values()
@@ -4336,6 +4347,51 @@ class NixlBaseConnectorWorker:
                 "Released NIXL state for replaced or locally invalid remote engine %s.",
                 engine_id,
             )
+
+    def _run_peer_maintenance(self) -> None:
+        """Heartbeat and release peers. The caller must hold the maintenance lock."""
+        self._last_peer_maintenance = time.perf_counter()
+        self._heartbeat_remote_engines()
+        self._cleanup_remote_engines()
+
+    def _start_peer_watchdog(self) -> None:
+        """Run peer maintenance while the engine is idle, so a dead prefill is
+        detected even when no request makes the engine step."""
+        if self._TRANSFER_MODE != "pull" or self._engine_heartbeat_interval <= 0:
+            return
+        self._peer_watchdog = threading.Thread(
+            target=self._peer_watchdog_loop,
+            name="nixl-peer-watchdog",
+            daemon=True,
+        )
+        self._peer_watchdog.start()
+
+    def _peer_watchdog_loop(self) -> None:
+        interval = self._engine_heartbeat_interval
+        while not self._peer_watchdog_stop.wait(interval):
+            # The main thread runs maintenance on every step; act only when it
+            # has not for a while.
+            if time.perf_counter() - self._last_peer_maintenance < 2 * interval:
+                continue
+            # Non-blocking: if the main thread holds the lock it is active, so
+            # it will run maintenance itself and the watchdog skips.
+            if not self._peer_maintenance_lock.acquire(blocking=False):
+                continue
+            try:
+                self._run_peer_maintenance()
+            except Exception:
+                logger.warning("NIXL peer watchdog failed", exc_info=True)
+            finally:
+                self._peer_maintenance_lock.release()
+
+    def _stop_peer_watchdog(self) -> None:
+        stop = getattr(self, "_peer_watchdog_stop", None)
+        if stop is None:
+            return
+        stop.set()
+        watchdog = getattr(self, "_peer_watchdog", None)
+        if watchdog is not None:
+            watchdog.join(timeout=self._engine_heartbeat_interval + 1)
 
     def _mark_remote_engine_invalid(self, engine_id: EngineId, now: float) -> None:
         """Schedule release of an engine whose local NIXL metadata is gone.
@@ -4463,6 +4519,7 @@ class NixlBaseConnectorWorker:
         if not hasattr(self, "_handshake_initiation_executor"):
             # error happens during init, no need to shutdown
             return
+        self._stop_peer_watchdog()
         self._handshake_initiation_executor.shutdown(wait=False)
         for handles in self._recving_transfers.values():
             for handle in handles:

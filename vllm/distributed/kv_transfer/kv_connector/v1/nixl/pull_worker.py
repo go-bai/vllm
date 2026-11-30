@@ -51,79 +51,80 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
-        for req_id, meta in metadata.reqs_to_recv.items():
-            meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                meta.local_block_ids, self._physical_blocks_per_logical_kv_block
-            )
-            assert meta.remote is not None
-            # Remote block IDs are kept logical here; expanded in
-            # _read_blocks_for_req using the remote engine's phys ratio.
-            remote_engine_id = meta.remote.engine_id
-            logger.debug(
-                "start_load_kv for request %s from remote engine %s. "
-                "Num local_block_ids: %s. Num remote_block_ids: %s. ",
-                req_id,
-                remote_engine_id,
-                len(meta.local_physical_block_ids),
-                len(meta.remote.block_ids),
-            )
-            # Full local hits and aborted cleanup only notify P; no recv is awaited.
-            # On a full local hit:
-            # - Notification failure must not fail the request: its KV is local.
-            # - Receive completion must not be reported: num_external_tokens == 0,
-            #   so the scheduler never entered WAITING_FOR_REMOTE_KVS to begin with.
-            # Aborted cleanup requests have already been removed from the scheduler.
-            if meta.awaiting_kvs or any(meta.local_block_ids):
-                self._recving_metadata[req_id] = meta
-            self._read_blocks_for_req(req_id, meta)
+        with self._peer_maintenance_lock:
+            for req_id, meta in metadata.reqs_to_recv.items():
+                meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
+                    meta.local_block_ids, self._physical_blocks_per_logical_kv_block
+                )
+                assert meta.remote is not None
+                # Remote block IDs are kept logical here; expanded in
+                # _read_blocks_for_req using the remote engine's phys ratio.
+                remote_engine_id = meta.remote.engine_id
+                logger.debug(
+                    "start_load_kv for request %s from remote engine %s. "
+                    "Num local_block_ids: %s. Num remote_block_ids: %s. ",
+                    req_id,
+                    remote_engine_id,
+                    len(meta.local_physical_block_ids),
+                    len(meta.remote.block_ids),
+                )
+                # Full local hits and aborted cleanup only notify P; no recv is awaited.
+                # On a full local hit:
+                # - Notification failure must not fail the request: its KV is local.
+                # - Receive completion must not be reported: num_external_tokens == 0,
+                #   so the scheduler never entered WAITING_FOR_REMOTE_KVS to begin with.
+                # Aborted cleanup requests have already been removed from the scheduler.
+                if meta.awaiting_kvs or any(meta.local_block_ids):
+                    self._recving_metadata[req_id] = meta
+                self._read_blocks_for_req(req_id, meta)
 
-        # Start transfers for requests whose handshakes have now finished.
-        while not self._ready_requests.empty():
-            self._read_blocks_for_req(*self._ready_requests.get_nowait())
+            # Start transfers for requests whose handshakes have now finished.
+            while not self._ready_requests.empty():
+                self._read_blocks_for_req(*self._ready_requests.get_nowait())
 
-        if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
-            # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
-            # has nothing to send. Report the requests as sent right away so
-            # the scheduler-side aggregation (world_size workers, and any
-            # sibling connector inside a MultiConnector) still completes.
-            self._replicated_pcp_done_sending.update(metadata.reqs_to_send)
-            return
+            if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
+                # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
+                # has nothing to send. Report the requests as sent right away so
+                # the scheduler-side aggregation (world_size workers, and any
+                # sibling connector inside a MultiConnector) still completes.
+                self._replicated_pcp_done_sending.update(metadata.reqs_to_send)
+                return
 
-        # Keep around the requests that have been part of a batch. This is
-        # needed because async scheduling pushes the misalignment between the
-        # moment in which requests expiration is set (P side) and the moment in
-        # which blocks are read from D. As P can now more easily lag behind D
-        # while processing the next batch, we make sure to only set an
-        # expiration for requests that have not been read from D yet.
-        for req_id in metadata.reqs_in_batch:
-            self._reqs_to_process.add(req_id)
+            # Keep around the requests that have been part of a batch. This is
+            # needed because async scheduling pushes the misalignment between the
+            # moment in which requests expiration is set (P side) and the moment in
+            # which blocks are read from D. As P can now more easily lag behind D
+            # while processing the next batch, we make sure to only set an
+            # expiration for requests that have not been read from D yet.
+            for req_id in metadata.reqs_in_batch:
+                self._reqs_to_process.add(req_id)
 
-        # Remove all requests that are not to be processed (eg aborted).
-        for req_id in metadata.reqs_not_processed:
-            self._reqs_to_process.discard(req_id)
-            # We should never get an abort after setting an expiry timer
-            assert req_id not in self._reqs_to_send
+            # Remove all requests that are not to be processed (eg aborted).
+            for req_id in metadata.reqs_not_processed:
+                self._reqs_to_process.discard(req_id)
+                # We should never get an abort after setting an expiry timer
+                assert req_id not in self._reqs_to_send
 
-        # Add to requests that are waiting to be read and track expiration.
-        # Deadlines are stamped with the scheduler process's perf_counter,
-        # which is not comparable to ours when the worker runs in another
-        # process on another node (perf_counter epochs differ by boot time).
-        # Rebase the remaining TTL onto our clock; broadcast latency only
-        # lengthens the lease, which is the safe direction. A cross-node
-        # epoch gap larger than the TTL otherwise expires the lease on
-        # arrival and the blocks are freed before D reads them.
-        now_local = time.perf_counter()
-        for req_id, expiration_time in metadata.reqs_to_send.items():
-            if req_id in self._reqs_to_process:
-                if metadata.scheduler_clock:
-                    expiration_time = now_local + (
-                        expiration_time - metadata.scheduler_clock
-                    )
-                self._reqs_to_send[req_id] = expiration_time
+            # Add to requests that are waiting to be read and track expiration.
+            # Deadlines are stamped with the scheduler process's perf_counter,
+            # which is not comparable to ours when the worker runs in another
+            # process on another node (perf_counter epochs differ by boot time).
+            # Rebase the remaining TTL onto our clock; broadcast latency only
+            # lengthens the lease, which is the safe direction. A cross-node
+            # epoch gap larger than the TTL otherwise expires the lease on
+            # arrival and the blocks are freed before D reads them.
+            now_local = time.perf_counter()
+            for req_id, expiration_time in metadata.reqs_to_send.items():
+                if req_id in self._reqs_to_process:
+                    if metadata.scheduler_clock:
+                        expiration_time = now_local + (
+                            expiration_time - metadata.scheduler_clock
+                        )
+                    self._reqs_to_send[req_id] = expiration_time
 
-        # Send heartbeats to P-side engines to keep KV blocks alive while
-        # requests sit in the D scheduler WAITING queue.
-        self._send_heartbeats(metadata)
+            # Send heartbeats to P-side engines to keep KV blocks alive while
+            # requests sit in the D scheduler WAITING queue.
+            self._send_heartbeats(metadata)
 
     def _is_turn2_read_expired(self, meta: ReqMeta) -> bool:
         """Whether D's cached blocks for this turn-2 readback have (nearly) expired."""
