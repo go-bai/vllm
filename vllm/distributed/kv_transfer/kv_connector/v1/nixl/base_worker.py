@@ -4390,27 +4390,35 @@ class NixlBaseConnectorWorker:
             worker = worker_ref()
             if worker is None:
                 return
-            # The main thread runs maintenance on every step; act only when it
-            # has not for a while.
-            if time.perf_counter() - worker._last_peer_maintenance < 2 * interval:
-                continue
-            # Non-blocking: if the main thread holds the lock it is active, so
-            # it will run maintenance itself and the watchdog skips.
-            if not worker._peer_maintenance_lock.acquire(blocking=False):
-                continue
-            try:
-                # NIXL runs without internal locking here (no sync mode), and
-                # the handshake thread calls add_remote_agent/prep_xfer_dlist.
-                # Do not add send_notif to that overlap.
-                with worker._handshake_lock:
-                    busy = bool(worker._handshake_futures)
-                if busy:
-                    continue
-                worker._run_peer_maintenance()
-            except Exception:
-                logger.warning("NIXL peer watchdog failed", exc_info=True)
-            finally:
-                worker._peer_maintenance_lock.release()
+            NixlBaseConnectorWorker._peer_watchdog_pass(worker, interval)
+            # Drop the strong reference so the worker can be collected while
+            # this thread waits for the next tick.
+            del worker
+
+    @staticmethod
+    def _peer_watchdog_pass(worker: "NixlBaseConnectorWorker", interval: float) -> None:
+        """One maintenance pass, or nothing if the main thread is active."""
+        # The main thread runs maintenance on every step; act only when it
+        # has not for a while.
+        if time.perf_counter() - worker._last_peer_maintenance < 2 * interval:
+            return
+        # Non-blocking: if the main thread holds the lock it is active, so
+        # it will run maintenance itself and the watchdog skips.
+        if not worker._peer_maintenance_lock.acquire(blocking=False):
+            return
+        try:
+            # NIXL runs without internal locking here (no sync mode), and
+            # the handshake thread calls add_remote_agent/prep_xfer_dlist.
+            # Do not add send_notif to that overlap.
+            with worker._handshake_lock:
+                busy = bool(worker._handshake_futures)
+            if busy:
+                return
+            worker._run_peer_maintenance()
+        except Exception:
+            logger.warning("NIXL peer watchdog failed", exc_info=True)
+        finally:
+            worker._peer_maintenance_lock.release()
 
     def _stop_peer_watchdog(self) -> None:
         stop = getattr(self, "_peer_watchdog_stop", None)
@@ -4418,7 +4426,10 @@ class NixlBaseConnectorWorker:
             return
         stop.set()
         watchdog = getattr(self, "_peer_watchdog", None)
-        if watchdog is not None:
+        # The worker's last reference can be dropped on the watchdog thread
+        # (__del__ -> shutdown() -> here); joining itself would raise into the
+        # pass, and the stop event is set either way.
+        if watchdog is not None and watchdog is not threading.current_thread():
             watchdog.join(timeout=self._engine_heartbeat_interval + 1)
 
     def _mark_remote_engine_invalid(self, engine_id: EngineId, now: float) -> None:

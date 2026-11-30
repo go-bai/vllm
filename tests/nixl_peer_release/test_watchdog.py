@@ -9,6 +9,7 @@ base_worker.py copied over the installed one.
 """
 
 import gc
+import logging
 import threading
 import time
 
@@ -52,6 +53,17 @@ class StubRecorder:
 
     def cleanup(self, **kwargs):
         self.calls.append("cleanup")
+
+
+class LogCapture(logging.Handler):
+    """Collects records emitted through the module logger."""
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
 
 
 class NixlWrapperRecorder:
@@ -309,16 +321,55 @@ def test_shutdown_stops_watchdog():
 def test_watchdog_exits_when_worker_collected():
     """The thread must not keep the worker (and its GPU memory) alive."""
     w = make_worker()
-    rec = StubRecorder()
-    stub_maintenance(w, rec)
+    passes = []
+    w._heartbeat_remote_engines = lambda: passes.append(1)
+    w._cleanup_remote_engines = lambda: None
+    w._last_peer_maintenance = time.perf_counter() - 10
     w._start_peer_watchdog()
     thread = w._peer_watchdog
     assert thread is not None and thread.is_alive(), thread
+    # Let several passes run first: the worker used to stay bound across the
+    # wait, so only a worker dropped before the first tick could be collected.
+    assert wait_for(lambda: len(passes) >= 3), passes
     del w
     gc.collect()
     thread.join(timeout=WAIT_TIMEOUT)
     assert not thread.is_alive(), thread
     print("PASS test_watchdog_exits_when_worker_collected")
+
+
+def test_stop_from_watchdog_thread_does_not_join_self():
+    """The last reference may be dropped on the watchdog thread.
+
+    __del__ -> shutdown() -> _stop_peer_watchdog() then runs on that very
+    thread; joining itself would raise into the pass and be logged.
+    """
+    w = make_worker()
+    errors = []
+    capture = LogCapture()
+    thread = None
+
+    def maintenance():
+        try:
+            w._stop_peer_watchdog()
+        except BaseException as exc:  # noqa: BLE001 - report whatever escapes
+            errors.append(exc)
+
+    w._heartbeat_remote_engines = maintenance
+    w._cleanup_remote_engines = lambda: None
+    w._last_peer_maintenance = time.perf_counter() - 10
+    bw.logger.addHandler(capture)
+    try:
+        w._start_peer_watchdog()
+        thread = w._peer_watchdog
+        assert thread is not None, w._peer_watchdog
+        thread.join(timeout=WAIT_TIMEOUT)
+    finally:
+        bw.logger.removeHandler(capture)
+    assert not thread.is_alive(), thread
+    assert errors == [], errors
+    assert capture.records == [], [record.getMessage() for record in capture.records]
+    print("PASS test_stop_from_watchdog_thread_does_not_join_self")
 
 
 if __name__ == "__main__":
@@ -332,4 +383,5 @@ if __name__ == "__main__":
     test_end_to_end_idle_release()
     test_shutdown_stops_watchdog()
     test_watchdog_exits_when_worker_collected()
+    test_stop_from_watchdog_thread_does_not_join_self()
     print("ALL PASS")
