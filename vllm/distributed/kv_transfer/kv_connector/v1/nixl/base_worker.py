@@ -11,6 +11,7 @@ import queue
 import threading
 import time
 import uuid
+import weakref
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -2097,33 +2098,39 @@ class NixlBaseConnectorWorker:
         return self._ple_block_len
 
     def unregister_kv_caches(self) -> None:
-        if self._kv_unregistered or not self._registered_descs:
-            return
-        self._release_local_xfer_handles()
-        # Remote engines hold local handles too; they handshake again on demand.
-        for engine_id in list(self._remote_agents):
-            self._cleanup_remote_engine(engine_id, log_eviction=False)
-        for descs in self._registered_descs:
-            self.nixl_wrapper.deregister_memory(descs)
-        self._kv_unregistered = True
+        # Sleep/discard and the extensible-KV weight update run while the
+        # engine is idle, i.e. exactly when the peer watchdog runs maintenance.
+        # Both release per-engine NIXL state, so take the maintenance lock.
+        with self._peer_maintenance_lock:
+            if self._kv_unregistered or not self._registered_descs:
+                return
+            self._release_local_xfer_handles()
+            # Remote engines hold local handles too; they handshake again on demand.
+            for engine_id in list(self._remote_agents):
+                self._cleanup_remote_engine(engine_id, log_eviction=False)
+            for descs in self._registered_descs:
+                self.nixl_wrapper.deregister_memory(descs)
+            self._kv_unregistered = True
 
     def restore_kv_caches(self) -> None:
-        if not self._kv_unregistered:
-            return
-        for descs in self._registered_descs:
-            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-        self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
-            self.register_local_xfer_handler(self.block_size)
-        )
-        # Peers load the new registration from the agent metadata.
-        payload = self.xfer_handshake_metadata
-        assert payload is not None
-        agent_metadata = msgspec.msgpack.decode(
-            payload.agent_metadata_bytes, type=NixlAgentMetadata
-        )
-        agent_metadata.agent_metadata = self.nixl_wrapper.get_agent_metadata()
-        payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
-        self._kv_unregistered = False
+        with self._peer_maintenance_lock:
+            if not self._kv_unregistered:
+                return
+            for descs in self._registered_descs:
+                self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            (
+                self.src_xfer_handles_by_block_size[self.block_size],
+                self.src_blocks_data,
+            ) = self.register_local_xfer_handler(self.block_size)
+            # Peers load the new registration from the agent metadata.
+            payload = self.xfer_handshake_metadata
+            assert payload is not None
+            agent_metadata = msgspec.msgpack.decode(
+                payload.agent_metadata_bytes, type=NixlAgentMetadata
+            )
+            agent_metadata.agent_metadata = self.nixl_wrapper.get_agent_metadata()
+            payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
+            self._kv_unregistered = False
 
     def _build_mamba_local(self, base_addresses: list[int]) -> np.ndarray:
         """Build desc regions (conv sub-projections + ssm) per layer for
@@ -4359,30 +4366,51 @@ class NixlBaseConnectorWorker:
         detected even when no request makes the engine step."""
         if self._TRANSFER_MODE != "pull" or self._engine_heartbeat_interval <= 0:
             return
+        # Only a weak reference: the thread must not keep the worker (and the
+        # GPU memory it owns) alive. It exits once the worker is collected.
         self._peer_watchdog = threading.Thread(
-            target=self._peer_watchdog_loop,
+            target=NixlBaseConnectorWorker._peer_watchdog_loop,
+            args=(
+                weakref.ref(self),
+                self._peer_watchdog_stop,
+                self._engine_heartbeat_interval,
+            ),
             name="nixl-peer-watchdog",
             daemon=True,
         )
         self._peer_watchdog.start()
 
-    def _peer_watchdog_loop(self) -> None:
-        interval = self._engine_heartbeat_interval
-        while not self._peer_watchdog_stop.wait(interval):
+    @staticmethod
+    def _peer_watchdog_loop(
+        worker_ref: weakref.ReferenceType["NixlBaseConnectorWorker"],
+        stop_event: threading.Event,
+        interval: float,
+    ) -> None:
+        while not stop_event.wait(interval):
+            worker = worker_ref()
+            if worker is None:
+                return
             # The main thread runs maintenance on every step; act only when it
             # has not for a while.
-            if time.perf_counter() - self._last_peer_maintenance < 2 * interval:
+            if time.perf_counter() - worker._last_peer_maintenance < 2 * interval:
                 continue
             # Non-blocking: if the main thread holds the lock it is active, so
             # it will run maintenance itself and the watchdog skips.
-            if not self._peer_maintenance_lock.acquire(blocking=False):
+            if not worker._peer_maintenance_lock.acquire(blocking=False):
                 continue
             try:
-                self._run_peer_maintenance()
+                # NIXL runs without internal locking here (no sync mode), and
+                # the handshake thread calls add_remote_agent/prep_xfer_dlist.
+                # Do not add send_notif to that overlap.
+                with worker._handshake_lock:
+                    busy = bool(worker._handshake_futures)
+                if busy:
+                    continue
+                worker._run_peer_maintenance()
             except Exception:
                 logger.warning("NIXL peer watchdog failed", exc_info=True)
             finally:
-                self._peer_maintenance_lock.release()
+                worker._peer_maintenance_lock.release()
 
     def _stop_peer_watchdog(self) -> None:
         stop = getattr(self, "_peer_watchdog_stop", None)
@@ -4429,7 +4457,12 @@ class NixlBaseConnectorWorker:
         all per-engine data structures. Used by TTL eviction, replaced/invalid
         peer cleanup and shutdown.
         """
-        assert engine_id in self._remote_agents
+        # The dlist handles below are released before the agents are claimed,
+        # so check presence first: a second caller (e.g. sleep/wake unregister
+        # racing the watchdog) must return without releasing them again.
+        with self._handshake_lock:
+            if engine_id not in self._remote_agents:
+                return
 
         # Notif-only engines (push-mode D side) have no descriptor state.
         for stage in self._remote_stages.pop(engine_id, {}).values():
@@ -4437,7 +4470,11 @@ class NixlBaseConnectorWorker:
                 self.nixl_wrapper.release_dlist_handle(handle)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
-            agents = self._remote_agents.pop(engine_id)
+            agents = self._remote_agents.pop(engine_id, None)
+            if agents is None:
+                # Another caller claimed it between the check and the pop; it
+                # already released the NIXL state.
+                return
             self._engine_last_heartbeat.pop(engine_id, None)
             for address, eid in list(self._engine_by_address.items()):
                 if eid == engine_id:
@@ -4520,9 +4557,22 @@ class NixlBaseConnectorWorker:
             # error happens during init, no need to shutdown
             return
         self._stop_peer_watchdog()
-        self._handshake_initiation_executor.shutdown(wait=False)
-        for handles in self._recving_transfers.values():
-            for handle in handles:
-                self.nixl_wrapper.release_xfer_handle(handle)
-        self._recving_transfers.clear()
-        self._finish_shutdown()
+        # A watchdog pass may already be inside NIXL; wait for it before tearing
+        # NIXL down. Keep holding the lock so no new pass starts. An early
+        # __init__ failure may not have created it yet.
+        maintenance_lock = getattr(self, "_peer_maintenance_lock", None)
+        maintenance_held = False
+        if maintenance_lock is not None:
+            maintenance_held = maintenance_lock.acquire(timeout=30)
+            if not maintenance_held:
+                logger.warning("NIXL peer watchdog still running at shutdown")
+        try:
+            self._handshake_initiation_executor.shutdown(wait=False)
+            for handles in self._recving_transfers.values():
+                for handle in handles:
+                    self.nixl_wrapper.release_xfer_handle(handle)
+            self._recving_transfers.clear()
+            self._finish_shutdown()
+        finally:
+            if maintenance_held:
+                maintenance_lock.release()
